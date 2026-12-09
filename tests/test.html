@@ -1,0 +1,481 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>state-strip-card tests</title>
+<pre id="out">RUNNING</pre>
+<div id="stage" style="width:420px"></div>
+<script src="../dist/state-strip-card.js"></script>
+<script>
+(async () => {
+  const Card = customElements.get("state-strip-card");
+  const H = Card.helpers;
+  const lines = []; let fails = 0;
+  const eq = (name, got, want) => {
+    const ok = JSON.stringify(got) === JSON.stringify(want);
+    if (!ok) fails++;
+    lines.push(`${ok ? "PASS" : "FAIL"} ${name}${ok ? "" : `\n   got  ${JSON.stringify(got)}\n   want ${JSON.stringify(want)}`}`);
+  };
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const HOUR = 3600000, MIN = 60000, DAY = 24 * HOUR;
+  const stage = document.getElementById("stage");
+  const ENT = "sensor.heating_state";
+
+  /* ================= pure helpers ================= */
+
+  eq("normalize: sorts, uses lc over lu, drops repeats",
+    H.normalizeHistory([{ s: "idle", lu: 300 }, { s: "idle", lu: 100 }, { s: "heating", lu: 250, lc: 200 }, null, { lu: 5 }]),
+    [{ t: 100000, s: "idle" }, { t: 200000, s: "heating" }, { t: 300000, s: "idle" }]);
+  eq("normalize: long-form rows", H.normalizeHistory([{ state: "on", last_changed: "2026-01-01T00:00:00Z" }]),
+    [{ t: Date.parse("2026-01-01T00:00:00Z"), s: "on" }]);
+  eq("normalize: empty", H.normalizeHistory(undefined), []);
+
+  const pts = [{ t: 0, s: "idle" }, { t: 2 * HOUR, s: "heating" }, { t: 3 * HOUR, s: "idle" }];
+  eq("segments: clipped to the window, open end runs to now",
+    H.buildSegments(pts, 1 * HOUR, 5 * HOUR),
+    [{ s: "idle", from: HOUR, to: 2 * HOUR }, { s: "heating", from: 2 * HOUR, to: 3 * HOUR }, { s: "idle", from: 3 * HOUR, to: 5 * HOUR }]);
+  eq("segments: everything before the window collapses to the state at its start",
+    H.buildSegments(pts, 4 * HOUR, 5 * HOUR), [{ s: "idle", from: 4 * HOUR, to: 5 * HOUR }]);
+  eq("segments: gap before first point stays empty",
+    H.buildSegments([{ t: 3 * HOUR, s: "idle" }], HOUR, 5 * HOUR), [{ s: "idle", from: 3 * HOUR, to: 5 * HOUR }]);
+  eq("segments: none", H.buildSegments([], 0, HOUR), []);
+
+  eq("live: newer different state is appended", H.withLive(pts, { t: 4 * HOUR, s: "heating" }).slice(-1), [{ t: 4 * HOUR, s: "heating" }]);
+  eq("live: same state changes nothing", H.withLive(pts, { t: 4 * HOUR, s: "idle" }).length, 3);
+  eq("live: older timestamp still wins on state", H.withLive(pts, { t: HOUR, s: "heating" }).slice(-1), [{ t: 3 * HOUR + 1, s: "heating" }]);
+  eq("live: no history yet", H.withLive([], { t: 5, s: "idle" }), [{ t: 5, s: "idle" }]);
+
+  const segs = H.buildSegments(
+    [{ t: 0, s: "idle" }, { t: HOUR, s: "heating" }, { t: HOUR + 10 * MIN, s: "idle" }, { t: 2 * HOUR, s: "heating" }, { t: 2 * HOUR + 5 * MIN, s: "unavailable" }, { t: 3 * HOUR, s: "heating" }],
+    0, 3 * HOUR + 20 * MIN);
+  eq("summary: total, runs, last run",
+    H.summarize(segs, ["heating"]),
+    { total: 35 * MIN, runs: 3, lastRun: { s: "heating", from: 3 * HOUR, to: 3 * HOUR + 20 * MIN } });
+  eq("summary: nothing ran", H.summarize(H.buildSegments(pts.slice(0, 1), 0, HOUR), ["heating"]), { total: 0, runs: 0, lastRun: null });
+
+  eq("duration", [0, 400, 45000, 59600, 9.6 * MIN, HOUR, 104 * MIN, 225.6 * HOUR].map(H.fmtDuration),
+    ["0m", "0m", "45s", "1m", "10m", "1h", "1h 44m", "225h 36m"]);
+  eq("window label", [12, 24, 36, 48, 168, 720].map(H.fmtWindow), ["12 h", "24 h", "36 h", "2 d", "7 d", "30 d"]);
+  eq("kind", ["heating", "on", "idle", "off", "unavailable", "unknown"].map((s) => H.kindOf(s, ["heating", "on"])),
+    ["on", "on", "idle", "off", "na", "na"]);
+  eq("colour: names, hex, junk", ["deep-orange", " #123456 ", "", 7].map(H.cssColor),
+    ["var(--deep-orange-color)", "#123456", null, null]);
+  eq("backoff: doubles from 15 s up to 5 min", [0, 1, 2, 3, 5, 9].map(H.backoffMs), [0, 15000, 30000, 60000, 240000, 300000]);
+
+  // ---- more than two states ----
+  const ac = H.autoColors(["idle", "washing", "rinsing", "spinning", "unavailable", "error", "heating"]);
+  eq("colours: resting grey, alert red, heating its usual orange, nothing for unavailable",
+    [ac.idle, ac.error, ac.heating, "unavailable" in ac], ["rgba(127, 127, 127, 0.32)", "#eb6263", "#e76624", false]);
+  eq("colours: every other state gets its own", new Set([ac.washing, ac.rinsing, ac.spinning, ac.heating]).size, 4);
+  eq("colours: a state keeps its colour when the others around it change",
+    [H.autoColors(["washing"]).washing, H.autoColors(["washing", "idle", "zzz"]).washing], [ac.washing, ac.washing]);
+  const lots = H.autoColors("abcdefghijkl".split(""));
+  eq("colours: more states than colours share a neutral one, none repeats a hue",
+    [Object.values(lots).filter((c) => c.startsWith("rgba")).length, new Set(Object.values(lots).filter((c) => c[0] === "#")).size], [5, 7]);
+  eq("per state: time per state, longest first, without unavailable",
+    H.perState([{ s: "idle", from: 0, to: 10 }, { s: "washing", from: 10, to: 50 }, { s: "unavailable", from: 50, to: 90 }, { s: "idle", from: 90, to: 95 }]),
+    [{ s: "washing", ms: 40 }, { s: "idle", ms: 15 }]);
+  eq("kind and summary accept a function", [H.kindOf("x", (s) => s === "x"), H.summarize([{ s: "x", from: 0, to: 5 }], (s) => s === "x").total], ["on", 5]);
+
+  eq("colours: Off and Idle are resting too", [H.autoColors(["Off"]).Off, H.autoColors(["Idle"]).Idle], ["rgba(127, 127, 127, 0.32)", "rgba(127, 127, 127, 0.32)"]);
+  eq("colours: a state called constructor is just a state", typeof H.autoColors(["constructor"]).constructor, "string");
+
+  // ---- compacting what gets drawn ----
+  const keyOf = (g) => (g.s === "heating" ? "on" : "idle"), isActive = (g) => g.s === "heating";
+  const numeric = []; // a power sensor: a new value every 5 s for 12 h
+  for (let i = 0; i < 8640; i++) numeric.push({ s: String(400 + (i % 97)), from: i * 5000, to: (i + 1) * 5000 });
+  eq("compact: thousands of different numeric states become one block",
+    H.compactSegments(numeric, 0, 12 * HOUR, 300, keyOf, isActive).length, 1);
+  const flicker = []; // alternating every 5 s
+  for (let i = 0; i < 8640; i++) flicker.push({ s: i % 2 ? "heating" : "idle", from: i * 5000, to: (i + 1) * 5000 });
+  const fl = H.compactSegments(flicker, 0, 12 * HOUR, 300, keyOf, isActive);
+  eq("compact: flicker costs at most about one block per pixel", fl.length <= 301, true);
+  eq("compact: blocks still cover the whole span without gaps", [fl[0].from, fl[fl.length - 1].to, fl.every((b, i) => !i || b.from === fl[i - 1].to)], [0, 12 * HOUR, true]);
+  const burst = [{ s: "idle", from: 0, to: 6 * HOUR }, { s: "heating", from: 6 * HOUR, to: 6 * HOUR + 20000 }, { s: "idle", from: 6 * HOUR + 20000, to: 12 * HOUR }];
+  eq("compact: a run thinner than a pixel stays visible as its own block",
+    H.compactSegments(burst, 0, 12 * HOUR, 300, keyOf, isActive).map((b) => b.key), ["idle", "on", "idle"]);
+  eq("compact: neighbours that look alike merge",
+    H.compactSegments([{ s: "idle", from: 0, to: HOUR }, { s: "standby", from: HOUR, to: 2 * HOUR }], 0, 2 * HOUR, 300, keyOf, isActive),
+    [{ from: 0, to: 2 * HOUR, s: "idle", key: "idle" }]);
+
+  const duty = []; // 15 min on, 45 min off, for 30 days
+  for (let i = 0; i < 720; i++) duty.push({ s: "heating", from: i * HOUR, to: i * HOUR + 15 * MIN }, { s: "idle", from: i * HOUR + 15 * MIN, to: (i + 1) * HOUR });
+  eq("compact: a quarter-time cycle on a long window is drawn faint, not solid",
+    H.compactSegments(duty, 0, 720 * HOUR, 400, keyOf, isActive).map((b) => [b.key, b.a]), [["on|0.5", 0.5]]);
+
+  const mixed = [{ s: "idle", from: 0, to: 6 * HOUR }, { s: "washing", from: 6 * HOUR, to: 6 * HOUR + 10000 }, { s: "rinsing", from: 6 * HOUR + 10000, to: 6 * HOUR + 100000 }, { s: "idle", from: 6 * HOUR + 100000, to: 12 * HOUR }];
+  eq("compact: a mixed block shows the state that took most of it",
+    H.compactSegments(mixed, 0, 12 * HOUR, 300, (g) => g.s, (g) => g.s !== "idle").map((b) => b.s), ["idle", "rinsing", "idle"]);
+
+  // ---- ticks ----
+  const zone = (offsetMin) => (t) => {
+    const d = new Date(t + offsetMin * MIN);
+    return { hour: d.getUTCHours(), minute: d.getUTCMinutes(), day: Math.floor((t + offsetMin * MIN) / DAY) };
+  };
+  const utc = zone(0);
+  const t0 = Date.parse("2026-12-09T05:13:00Z");
+  const hoursOf = (r, loc) => r.ticks.map((k) => loc(k.t).hour);
+  eq("ticks: 12 h in 400 px -> every 2 h on even hours", hoursOf(H.pickTicks(t0, t0 + 12 * HOUR, 400, utc), utc), [6, 8, 10, 12, 14, 16]);
+  eq("ticks: wide card -> hourly", H.pickTicks(t0, t0 + 12 * HOUR, 800, utc).ticks.length, 12);
+  eq("ticks: narrow card -> every 6 h", hoursOf(H.pickTicks(t0, t0 + 12 * HOUR, 120, utc), utc), [6, 12]);
+  eq("ticks: local hour decides (UTC+2)", hoursOf(H.pickTicks(t0, t0 + 12 * HOUR, 250, zone(120)), zone(120)), [9, 12, 15, 18]);
+  const india = H.pickTicks(t0, t0 + 12 * HOUR, 400, zone(330));
+  eq("ticks: half-hour zone (UTC+5:30) lands on local full hours",
+    [india.ticks.every((k) => zone(330)(k.t).minute === 0), hoursOf(india, zone(330))], [true, [12, 14, 16, 18, 20, 22]]);
+  eq("ticks: 45-minute zone (UTC+5:45) too", H.pickTicks(t0, t0 + 12 * HOUR, 400, zone(345)).ticks.every((k) => zone(345)(k.t).minute === 0), true);
+  const two = H.pickTicks(t0, t0 + 48 * HOUR, 400, utc);
+  eq("ticks: 2 days -> 6-hourly, midnights marked as dates",
+    [two.step, two.ticks.filter((k) => k.date).length, two.ticks.filter((k) => k.date).every((k) => utc(k.t).hour === 0)], [6, 2, true]);
+  const month = H.pickTicks(t0, t0 + 720 * HOUR, 300, utc);
+  eq("ticks: 30 days in 300 px -> a handful of weekly dates, all at midnight",
+    [month.step, month.ticks.length <= 6, month.ticks.length >= 4, month.ticks.every((k) => k.date && utc(k.t).hour === 0)], [168, true, true, true]);
+  eq("ticks: 7 days -> daily dates", [H.pickTicks(t0, t0 + 168 * HOUR, 400, utc).step, H.pickTicks(t0, t0 + 168 * HOUR, 400, utc).ticks.length], [24, 7]);
+
+  eq("ticks: steps of 2, 3 and 14 days", [[96, 130], [240, 190], [720, 150]].map(([h, w]) => H.pickTicks(t0, t0 + h * HOUR, w, utc)).map((r) => [r.step, r.ticks.length >= 2 && r.ticks.length <= 4, r.ticks.every((k) => utc(k.t).hour === 0)]),
+    [[48, true, true], [72, true, true], [336, true, true]]);
+  // real zones, through the browser's own time-zone data
+  const real = (tz) => { const f = new Intl.DateTimeFormat("en-CA", { timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+    return (t) => { const p = {}; for (const x of f.formatToParts(new Date(t))) p[x.type] = x.value; return { hour: Number(p.hour) % 24, minute: Number(p.minute), day: Math.round(Date.UTC(+p.year, p.month - 1, +p.day) / DAY) }; }; };
+  const cairo = real("Africa/Cairo"), c0 = Date.parse("2026-04-21T10:00:00Z"); // clocks jump 00:00 -> 01:00 on 24 Apr
+  const cd = H.pickTicks(c0, c0 + 168 * HOUR, 400, cairo);
+  eq("ticks: a day without a local midnight still gets its date tick", [cd.step, cd.ticks.length, new Set(cd.ticks.map((k) => cairo(k.t).day)).size], [24, 7, 7]);
+  const berlin = real("Europe/Berlin"), b0 = Date.parse("2026-03-28T10:00:00Z"); // clocks change on 29 Mar
+  eq("ticks: across a clock change the ticks stay on round local hours", H.pickTicks(b0, b0 + 24 * HOUR, 400, berlin).ticks.every((k) => berlin(k.t).minute === 0 && berlin(k.t).hour % 3 === 0), true);
+
+  /* ================= the element, against a fake Home Assistant ================= */
+
+  const now = Date.now();
+  let calls = 0, mode = "ok", ready = [], deferred = null, oldRows = [], lastMsg = null;
+  const baseHistory = () => [{ s: "idle", lu: (now - 12 * HOUR) / 1000 }, { s: "heating", lu: (now - 5 * HOUR) / 1000 }, { s: "idle", lu: (now - 4.5 * HOUR) / 1000 }];
+  let history = baseHistory();
+  const conn = { addEventListener: (ev, fn) => ev === "ready" && ready.push(fn), removeEventListener: (ev, fn) => { ready = ready.filter((f) => f !== fn); } };
+  const mkHass = (state, changed, extra = {}) => ({
+    connection: conn,
+    locale: { language: "en", time_format: "24" },
+    config: { time_zone: "Europe/Bucharest" },
+    states: { [ENT]: { state, last_changed: new Date(changed).toISOString(), attributes: { friendly_name: "Heating State" } } },
+    callWS: (msg) => {
+      calls++; lastMsg = msg;
+      if (mode === "fail") return Promise.reject(new Error("boom"));
+      if (mode === "hang") return new Promise(() => {});
+      if (mode === "defer") return new Promise((res) => { deferred = () => res({ [msg.entity_ids[0]]: oldRows }); });
+      if (mode === "empty") return Promise.resolve({});
+      return Promise.resolve({ [msg.entity_ids[0]]: history });
+    },
+    ...extra,
+  });
+  const make = async (config, hass) => {
+    const c = document.createElement("state-strip-card");
+    c.setConfig({ entity: ENT, ...config });
+    c.hass = hass || mkHass("idle", now - 4.5 * HOUR);
+    stage.appendChild(c);
+    await sleep(25);
+    return c;
+  };
+  const TIME = "(\\w+ \\w+ )?\\d\\d:\\d\\d"; // a time, with the date in front when the test runs just after midnight
+
+  const el = await make({ title: "Heating", icon: "mdi:radiator", active_icon: "mdi:fire" });
+  const root = el.shadowRoot;
+  const txt = (s, r = root) => r.querySelector(s).textContent;
+  eq("card: reads history once on first show", calls, 1);
+  eq("card: total", txt(".total .v"), "30m");
+  eq("card: caption", txt(".total .c"), "last 12 h · 1×");
+  eq("card: idle icon", root.querySelector("ha-icon").getAttribute("icon"), "mdi:radiator");
+  eq("card: one active block", root.querySelectorAll(".seg.on").length, 1);
+  eq("card: status mentions the last run", new RegExp(`^Idle · last heating ${TIME} – \\d\\d:\\d\\d$`).test(txt(".status")), true);
+  eq("card: axis has labels", root.querySelectorAll(".tick").length > 2, true);
+  eq("card: bar has an aria-label", root.querySelector(".bar").getAttribute("aria-label"), "Heating: 30m active, last 12 h, now Idle");
+
+  // live state change is drawn without waiting for a history read
+  mode = "hang";
+  el.hass = mkHass("heating", now - 2 * MIN);
+  eq("card: live change drawn immediately", root.querySelectorAll(".seg.on").length, 2);
+  eq("card: live status", txt(".status"), "Heating · for 2m");
+  eq("card: icon switches", [root.querySelector(".icon").classList.contains("on"), root.querySelector("ha-icon").getAttribute("icon")], [true, "mdi:fire"]);
+  eq("card: total includes the running stretch", txt(".total .v"), "32m");
+
+  // a hung request is given up on, and a failed one keeps the old data
+  el._fetchedAt = 0;
+  const before = calls;
+  el._refresh(0);
+  eq("card: hung request holds the slot", [calls, el._inflight], [before + 1, true]);
+  el._abandon(el._seq, true); // what the 20 s guard does
+  eq("card: timeout frees the slot and counts as a failure", [el._inflight, el._fails], [false, 1]);
+  mode = "fail";
+  el._refresh(0, true);
+  await sleep(20);
+  eq("card: failed read keeps the old data", [txt(".total .v"), el._inflight, el._fails], ["32m", false, 2]);
+
+  // back-off: automatic reads wait, a wake-up or reconnect does not
+  mode = "ok";
+  const cb = calls;
+  el._tick(); await sleep(20);
+  eq("backoff: next automatic read waits", calls, cb);
+  history = history.concat([{ s: "heating", lu: (now - 2 * MIN) / 1000 }, { s: "idle", lu: (now - 1 * MIN) / 1000 }]);
+  ready.forEach((fn) => fn());
+  await sleep(20);
+  eq("card: websocket 'ready' reads at once despite the back-off", [calls, el._fails], [cb + 1, 0]);
+  el.hass = mkHass("idle", now - 1 * MIN);
+  await sleep(20);
+  eq("card: after reconnect data is current", [txt(".total .v"), txt(".total .c")], ["31m", "last 12 h · 2×"]);
+
+  // page wake-ups
+  el._fetchedAt = Date.now() - 6000;
+  const c3 = calls;
+  document.dispatchEvent(new Event("visibilitychange"));
+  await sleep(20);
+  eq("card: becoming visible triggers a read", calls, c3 + 1);
+  window.dispatchEvent(new Event("focus"));
+  await sleep(20);
+  eq("card: wake-ups are rate limited (5 s)", calls, c3 + 1);
+  el._fetchedAt = Date.now() - 6000;
+  document.dispatchEvent(new Event("resume"));
+  await sleep(20);
+  eq("card: an unfrozen page triggers a read", calls, c3 + 2);
+
+  // periodic tick: reads only when older than `refresh`
+  el._tick(); await sleep(20);
+  eq("card: tick does not re-read fresh data", calls, c3 + 2);
+  el._fetchedAt = Date.now() - 61000;
+  el._tick(); await sleep(20);
+  eq("card: tick re-reads after 60 s", calls, c3 + 3);
+
+  // a state change confirms against the recorder, but not every few seconds
+  const c3b = calls;
+  el._fetchedAt = Date.now() - 10000;
+  el.hass = mkHass("heating", Date.now()); await sleep(20);
+  eq("chatty: a change 10 s after a read does not read again", calls, c3b);
+  el._fetchedAt = Date.now() - 31000;
+  el.hass = mkHass("idle", Date.now()); await sleep(20);
+  eq("chatty: a change 31 s after a read does", calls, c3b + 1);
+  el.hass = mkHass("idle", now - 1 * MIN);
+
+  // stale marker when reads keep failing
+  mode = "fail";
+  el._fetchedAt = Date.now() - 4 * MIN;
+  el._tick(); await sleep(20);
+  eq("card: stale marker shown", new RegExp(`^no update since ${TIME}$`).test(txt(".total .c")), true);
+  eq("card: stale marker carries the reason", /\(boom\)$/.test(root.querySelector(".total .c").title), true);
+  mode = "ok";
+  el._retryAt = 0;
+  el._tick(); await sleep(20);
+  eq("card: stale marker clears on recovery", [txt(".total .c").startsWith("last 12 h"), root.querySelector(".total .c").title], [true, ""]);
+
+  // removed from the page and put back (view switch)
+  el.remove();
+  eq("card: listeners removed on detach", ready.length, 0);
+  const c4 = calls;
+  el._fetchedAt = 0;
+  stage.appendChild(el);
+  await sleep(20);
+  eq("card: re-attach reads again", calls, c4 + 1);
+  eq("card: exactly one reconnect listener after re-attach", ready.length, 1);
+  el.hass = mkHass("idle", now - 1 * MIN);
+  eq("card: still one listener after more hass updates", ready.length, 1);
+
+  // missing entity and bad config
+  el.hass = { ...mkHass("unavailable", now), states: {} };
+  eq("card: missing entity is named", [txt(".status").startsWith("Unavailable"), txt(".total .c")], [true, "entity not found"]);
+  let threw = false; try { document.createElement("state-strip-card").setConfig({}); } catch (e) { threw = true; }
+  eq("card: config without entity is rejected", threw, true);
+  let gridThrew = false, grid; try { grid = document.createElement("state-strip-card").getGridOptions(); } catch (e) { gridThrew = true; }
+  eq("card: grid options before any config do not throw", [gridThrew, grid && grid.rows], [false, 2]);
+  el.remove();
+
+  /* ---- failed reads ---- */
+  mode = "fail";
+  const dead = await make({});
+  eq("failure: first read failing says so", [txt(".total .v", dead.shadowRoot), txt(".total .c", dead.shadowRoot)], ["–", "history unavailable"]);
+  const deadSlim = await make({ layout: "slim" });
+  eq("failure: slim layout flags it too", [txt(".side", deadSlim.shadowRoot), deadSlim.shadowRoot.querySelector(".side").title], ["!", "history unavailable (boom)"]);
+  mode = "ok"; dead._retryAt = 0; dead._tick(); await sleep(20);
+  eq("failure: recovers by itself", txt(".total .c", dead.shadowRoot), "last 12 h · 2×");
+  dead.remove(); deadSlim.remove();
+
+  mode = "empty";
+  const unrec = await make({});
+  eq("no history: an entity the recorder does not keep is named", [txt(".total .c", unrec.shadowRoot), unrec._loaded], ["no recorded history", true]);
+  unrec.remove();
+  mode = "ok";
+
+  // recorder keeps less than the window: say since when, not "last 30 d"
+  history = [{ s: "idle", lu: (now - 10 * DAY) / 1000 }, { s: "heating", lu: (now - 9 * DAY) / 1000 }, { s: "idle", lu: (now - 9 * DAY + HOUR) / 1000 }];
+  const long = await make({ hours: 720 }, mkHass("idle", now - 9 * DAY + HOUR));
+  const lr = long.shadowRoot;
+  eq("long window: caption says since when the data exists", /^since \w+ \w+ \d\d:\d\d · 1×$/.test(txt(".total .c", lr)), true);
+  eq("long window: last run carries its date", /^Idle · last heating \w+ \w+ \d\d:\d\d – \d\d:\d\d$/.test(txt(".status", lr)), true);
+  eq("long window: date labels, few enough to read", [lr.querySelectorAll(".tick").length <= 9, [...lr.querySelectorAll(".tick")].every((n) => /^\w+ \w+$/.test(n.textContent))], [true, true]);
+  eq("long window: asks for the whole window", Math.round((Date.parse(lastMsg.end_time) - Date.parse(lastMsg.start_time)) / HOUR), 720);
+  long.remove();
+  history = [{ s: "idle", lu: (now - 7 * DAY) / 1000 }, { s: "heating", lu: (now - 5 * HOUR) / 1000 }, { s: "idle", lu: (now - 4.5 * HOUR) / 1000 }];
+  const week = await make({ hours: 168 });
+  eq("7 days fully covered: plain caption in days", txt(".total .c", week.shadowRoot), "last 7 d · 1×");
+  week.remove();
+  history = baseHistory();
+
+  /* ---- chatty numeric entity ---- */
+  const rows = [];
+  for (let i = 0; i < 8640; i++) rows.push({ s: String(400 + (i % 97)), lu: (now - 12 * HOUR + i * 5000) / 1000 });
+  history = rows;
+  const power = await make({}, mkHass("412", now - 5000));
+  eq("chatty: 8,640 numeric changes draw as a single block", power.shadowRoot.querySelectorAll(".seg").length, 1);
+  power.remove();
+  history = baseHistory();
+
+  /* ---- an answer that arrives after it was given up on ---- */
+  mode = "defer"; oldRows = [{ s: "idle", lu: (now - 12 * HOUR) / 1000 }];
+  const race = await make({}, mkHass("idle", now - MIN));
+  eq("race: first request is pending", [race._inflight, race._loaded], [true, undefined]);
+  race._abandon(race._seq, true);
+  mode = "ok"; race._refresh(0, true); await sleep(20);
+  const newer = race._points.length;
+  deferred(); await sleep(20);
+  eq("race: late answer is ignored", [race._points.length, newer > 1, race._inflight], [newer, true, false]);
+
+  // config changed while a read is in flight: read again now, ignore the old answer
+  mode = "defer"; oldRows = [{ s: "heating", lu: (now - 12 * HOUR) / 1000 }];
+  race._fetchedAt = 0; race._refresh(0, true);
+  const c7 = calls; const stale = deferred;
+  mode = "ok";
+  race.setConfig({ entity: ENT, hours: 6 });
+  await sleep(20);
+  eq("config change mid-read: a new read starts at once for the new window",
+    [calls, Math.round((Date.parse(lastMsg.end_time) - Date.parse(lastMsg.start_time)) / HOUR)], [c7 + 1, 6]);
+  stale(); await sleep(20);
+  eq("config change mid-read: the old answer is dropped", [race._points.length, txt(".total .c", race.shadowRoot)], [newer, "last 6 h · 1×"]);
+  race.remove();
+
+  /* ---- drawing errors ---- */
+  const boom = await make({}, mkHass("idle", now - MIN));
+  const realRender = boom._render; const errLog = console.error; console.error = () => {};
+  boom._render = () => { throw new Error("draw failed"); };
+  let escaped = false; try { boom.hass = mkHass("heating", now); } catch (e) { escaped = true; }
+  boom._fetchedAt = 0; const c6 = calls;
+  try { boom._tick(); } catch (e) { /* the timer swallows this */ }
+  await sleep(20);
+  console.error = errLog; boom._render = realRender;
+  eq("errors: hass setter never throws", escaped, false);
+  eq("errors: tick still reads when drawing fails", calls > c6, true);
+  boom.remove();
+
+  /* ---- second heartbeat: a new hass object alone revives a card whose timer is gone ---- */
+  const hb = await make({}, mkHass("idle", now - HOUR));
+  clearInterval(hb._timer); // simulate a lost timer
+  hb._fetchedAt = Date.now() - 10 * MIN; hb._renderedAt = Date.now() - 10 * MIN;
+  const c5 = calls;
+  hb.hass = mkHass("idle", now - HOUR); // unrelated state change somewhere in the house
+  await sleep(20);
+  eq("heartbeat: hass update alone re-reads stale data", calls, c5 + 1);
+  eq("heartbeat: and redraws", Date.now() - hb._renderedAt < 1000, true);
+  hb.hass = mkHass("idle", now - HOUR);
+  await sleep(20);
+  eq("heartbeat: no extra reads while fresh", calls, c5 + 1);
+
+  // hidden page: still reads, but only every 5 minutes
+  let hidden = true;
+  Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden });
+  hb._fetchedAt = Date.now() - 2 * MIN; hb._tick(); await sleep(20);
+  eq("hidden: no read at 2 min", calls, c5 + 1);
+  hb._fetchedAt = Date.now() - 6 * MIN; hb._tick(); await sleep(20);
+  eq("hidden: reads at 6 min", calls, c5 + 2);
+  hb._fetchedAt = Date.now() - 4 * MIN; hb._render();
+  eq("hidden: data 4 min old is not called stale while reads come every 5", txt(".total .c", hb.shadowRoot).startsWith("last 12 h"), true);
+  hidden = false;
+
+  /* ---- slim layout and options ---- */
+  const slim = await make({ layout: "slim", hours: 6, active_color: "deep-orange", inactive_color: "#123456", bar_height: 12, active_states: ["heating"] }, mkHass("idle", now - HOUR));
+  const sr = slim.shadowRoot, sc = sr.querySelector("ha-card");
+  eq("slim: no header", sr.querySelector(".head"), null);
+  eq("slim: bar, axis and total present", [!!sr.querySelector(".bar"), !!sr.querySelector(".axis"), txt(".side", sr)], [true, true, "30m"]);
+  eq("slim: one grid row", [slim.getGridOptions().rows, slim.getCardSize()], [1, 1]);
+  eq("slim: fits one 56 px row", sc.scrollHeight <= 56, true);
+  eq("options: colours and bar height", ["--ssc-active-color", "--ssc-inactive-color", "--ssc-bar-h"].map((v) => sc.style.getPropertyValue(v)),
+    ["var(--deep-orange-color)", "#123456", "12px"]);
+  eq("options: hours used for the window", Math.round((slim._win.end - slim._win.start) / HOUR), 6);
+  slim.setConfig({ entity: ENT, layout: "slim", hours: 6, show_axis: false, show_total: false });
+  eq("slim: axis and total can be hidden", [sr.querySelector(".axis"), sr.querySelector(".side")], [null, null]);
+  eq("slim: data survives a config change", slim._points.length > 0, true);
+  eq("full: two grid rows", hb.getGridOptions().rows, 2);
+  const big = document.createElement("state-strip-card");
+  big.setConfig({ entity: ENT, hours: 100000, bar_height: 44 });
+  eq("limits: hours capped, tall bar gets more grid rows", [big._config.hours, big.getGridOptions().rows], [720, 3]);
+
+  /* ---- generic use: other states as the active ones, per-state colours, default icon ---- */
+  const gen = await make({ active_states: ["idle"], state_colors: { heating: "cyan", idle: "#00ff00" } }, mkHass("idle", now - MIN));
+  const gr = gen.shadowRoot;
+  eq("generic: other states can be the active ones", [gr.querySelectorAll(".seg.on").length > 0, txt(".status", gr).startsWith("Idle · for ")], [true, true]);
+  eq("generic: per-state colours", [...new Set([...gr.querySelectorAll(".seg")].map((n) => n.style.background))].sort(), ["rgb(0, 255, 0)", "var(--cyan-color)"]);
+  eq("generic: default icon", gr.querySelector("ha-icon").getAttribute("icon"), "mdi:chart-timeline");
+  eq("generic: title falls back to the entity name", txt(".title", gr), "Heating State");
+
+  /* ---- more than two states ---- */
+  history = [[12 * 60, "idle"], [300, "washing"], [260, "rinsing"], [245, "spinning"], [235, "idle"], [90, "washing"], [60, "unavailable"], [50, "idle"]].map(([ago, s]) => ({ s, lu: (now - ago * MIN) / 1000 }));
+  const multi = await make({ color_by: "state" }, mkHass("idle", now - 50 * MIN));
+  const mr = multi.shadowRoot;
+  const bg = (cls) => [...mr.querySelectorAll(cls)].map((n) => n.style.background);
+  eq("multi: each state has its own colour on the bar", new Set(bg(".seg:not(.na)")).size, 4);
+  eq("multi: unavailable stays hatched", [mr.querySelectorAll(".seg.na").length, mr.querySelector(".seg.na").style.background], [1, ""]);
+  eq("multi: without active_states, everything but resting states is added up", [txt(".total .v", mr), txt(".total .c", mr)], ["1h 35m", "last 12 h · 2×"]);
+  eq("multi: legend lists time per state, longest first",
+    [...mr.querySelectorAll(".li")].map((n) => [...n.children].map((c) => c.textContent).join(" ").trim()), ["Idle 10h 15m", "Washing 1h 10m", "Rinsing 15m", "Spinning 10m"]);
+  eq("multi: legend dots match the bar", new Set(bg(".dot")).size, 4);
+  eq("multi: a run of several states is called active", /^Idle · last active /.test(txt(".status", mr)), true);
+  eq("multi: legend takes a grid row", [multi.getGridOptions().rows, hb.getGridOptions().rows], [3, 2]);
+  multi.hass = mkHass("spinning", now - MIN);
+  eq("multi: while active, icon and state name wear the state's colour",
+    [multi.shadowRoot.querySelector(".icon").style.getPropertyValue("--ssc-active"), multi.shadowRoot.querySelector(".status").style.getPropertyValue("--ssc-active")],
+    [H.autoColors(["spinning", "washing", "rinsing", "idle"]).spinning, H.autoColors(["spinning", "washing", "rinsing", "idle"]).spinning]);
+  multi.setConfig({ entity: ENT, color_by: "state", active_states: ["spinning"], state_colors: { washing: "#010203" }, show_legend: false });
+  await sleep(20);
+  eq("multi: explicit active states, own colours and no legend are respected",
+    [txt(".total .v", multi.shadowRoot), bg(".seg").includes("rgb(1, 2, 3)"), multi.shadowRoot.querySelector(".legend")], ["11m", true, null]);
+  const slimMulti = await make({ color_by: "state", layout: "slim" }, mkHass("idle", now - 50 * MIN));
+  eq("multi: slim with legend is two rows", [slimMulti.getGridOptions().rows, slimMulti.shadowRoot.querySelectorAll(".li").length], [2, 4]);
+  eq("two-state default: no legend, colours untouched", [hb.shadowRoot.querySelector(".legend"), [...hb.shadowRoot.querySelectorAll(".seg")].every((n) => !n.style.background)], [null, true]);
+  multi.remove(); slimMulti.remove();
+  history = baseHistory();
+  const sug = window.customCards.find((c) => c.type === "state-strip-card").getEntitySuggestion;
+  eq("suggestion: offered for word-state entities only",
+    [sug({}, "binary_sensor.door"), sug({}, "vacuum.robo"), sug({ states: { "sensor.w": { attributes: { device_class: "enum" } } } }, "sensor.w"), sug({ states: {} }, "sensor.power"), sug({}, "light.x")],
+    [{ config: { type: "custom:state-strip-card", entity: "binary_sensor.door" } }, { config: { type: "custom:state-strip-card", entity: "vacuum.robo", color_by: "state" } }, { config: { type: "custom:state-strip-card", entity: "sensor.w", color_by: "state" } }, null, null]);
+
+  const yaml = await make({ active_states: [true], state_colors: { true: "#040506" } }, mkHass("on", now - 10 * MIN));
+  eq("yaml: an unquoted on in active_states and state_colors still means on",
+    [txt(".total .v", yaml.shadowRoot), [...yaml.shadowRoot.querySelectorAll(".seg")].some((n) => n.style.background === "rgb(4, 5, 6)")], ["10m", true]);
+  yaml.remove();
+  history = [[720, "idle"], [300, "cleaning"], [250, "error"]].map(([ago, s]) => ({ s, lu: (now - ago * MIN) / 1000 }));
+  const vac = await make({ color_by: "state" }, mkHass("error", now - 250 * MIN));
+  eq("multi: an error is red but not counted as active time", [txt(".total .v", vac.shadowRoot), [...vac.shadowRoot.querySelectorAll(".seg")].some((n) => n.style.background === "rgb(235, 98, 99)")], ["50m", true]);
+  vac.remove();
+  history = baseHistory();
+
+  /* ---- config edits and clock steps ---- */
+  const c8 = calls;
+  gen.setConfig({ entity: ENT, title: "Renamed" }); await sleep(20);
+  eq("config: a title edit does not read the history again", [calls, txt(".title", gr)], [c8, "Renamed"]);
+  mode = "hang";
+  gen.setConfig({ entity: ENT, title: "Renamed", hours: 6 });
+  eq("config: new hours clears the old total", [calls, txt(".total .v", gr), txt(".total .c", gr)], [c8 + 1, "–", "last 6 h · 0×"]);
+  gen._abandon(gen._seq, false);
+  mode = "ok";
+  gen._fetchedAt = Date.now() + 2 * HOUR; gen._retryAt = Date.now() + 3 * HOUR; // the clock was set back
+  gen._tick(); await sleep(20);
+  eq("clock set back: reading goes on", [calls, txt(".total .v", gr)], [c8 + 2, "30m"]);
+
+  /* ---- locale ---- */
+  const loc = await make({}, mkHass("idle", now - 4.5 * HOUR, { locale: { language: "en", time_format: "12", time_zone: "local" }, config: { time_zone: "Pacific/Auckland" } }));
+  eq("locale: 12-hour clock is honoured", /(AM|PM)/i.test(txt(".status", loc.shadowRoot)), true);
+  eq("locale: 'local' time zone uses the browser's, not the server's", loc._local(now).hour, new Date(now).getHours());
+  const kat = await make({}, mkHass("idle", now - 4.5 * HOUR, { config: { time_zone: "Asia/Kathmandu" } }));
+  eq("locale: tick labels in a 45-minute zone are full hours", [...kat.shadowRoot.querySelectorAll(".tick")].every((n) => /:00$/.test(n.textContent)), true);
+
+  /* ---- markup safety and editor ---- */
+  const evil = '<img src=x onerror="window.__pwned=1">';
+  const xss = await make({ title: evil, icon: evil, state_colors: { idle: 'red;" onclick="x' } }, mkHass(evil, now - MIN));
+  await sleep(30);
+  eq("safety: state and config text never becomes markup", [xss.shadowRoot.querySelector("img"), window.__pwned, txt(".title", xss.shadowRoot)], [null, undefined, evil]);
+  const form = Card.getConfigForm();
+  eq("editor: every field has a label", JSON.stringify(form.schema).match(/"name":"[a-z_]+"/g).map((m) => m.slice(8, -1)).every((n) => form.computeLabel({ name: n }) !== n), true);
+
+  document.getElementById("out").textContent =
+    lines.join("\n") + `\n\nRESULT ${fails ? "FAILED" : "OK"} ${lines.length - fails}/${lines.length}`;
+})().catch((e) => { document.getElementById("out").textContent = "RESULT FAILED crash " + (e.stack || e); });
+</script>

@@ -1,0 +1,86 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>state-strip-card demo</title>
+<!--
+  The card outside Home Assistant with made-up data, in colours close to the default theme.
+  The README pictures come from here: ?theme=light|dark and ?show=all|states|slim.
+  ha-card and ha-icon are stand-ins. Icon paths are from Material Design Icons (Apache 2.0).
+-->
+<style>
+  :root {
+    --primary-text-color: #212121; --secondary-text-color: #727272;
+    --card-background-color: #fff; --page: #fafafa; --border: #e0e0e0;
+    --warning-color: #ffa600; --cyan-color: #00bcd4; --green-color: #4caf50; --grey-color: #9e9e9e;
+  }
+  :root.dark {
+    --primary-text-color: #e1e1e1; --secondary-text-color: #9b9b9b;
+    --card-background-color: #1c1c1c; --page: #111; --border: #333;
+    color-scheme: dark;
+  }
+  body { margin: 0; padding: 16px; background: var(--page); font-family: Roboto, Noto, sans-serif; }
+  #stage { width: 440px; display: grid; gap: 8px; }
+  /* what ha-card looks like; page styles don't reach into the card itself */
+  state-strip-card { background: var(--card-background-color); border-radius: 12px; border: 1px solid var(--border); }
+</style>
+<div id="stage"></div>
+<script>
+  const params = new URLSearchParams(location.search);
+  if (params.get("theme") === "dark") document.documentElement.classList.add("dark");
+  const ICONS = {
+    "mdi:radiator": "M7.95,3L6.53,5.19L7.95,7.4H7.94L5.95,10.5L4.22,9.6L5.64,7.39L4.22,5.19L6.22,2.09L7.95,3M13.95,2.89L12.53,5.1L13.95,7.3L13.94,7.31L11.95,10.4L10.22,9.5L11.64,7.3L10.22,5.1L12.22,2L13.95,2.89M20,2.89L18.56,5.1L20,7.3V7.31L18,10.4L16.25,9.5L17.67,7.3L16.25,5.1L18.25,2L20,2.89M2,22V14A2,2 0 0,1 4,12H20A2,2 0 0,1 22,14V22H20V20H4V22H2M6,14A1,1 0 0,0 5,15V17A1,1 0 0,0 6,18A1,1 0 0,0 7,17V15A1,1 0 0,0 6,14M10,14A1,1 0 0,0 9,15V17A1,1 0 0,0 10,18A1,1 0 0,0 11,17V15A1,1 0 0,0 10,14M14,14A1,1 0 0,0 13,15V17A1,1 0 0,0 14,18A1,1 0 0,0 15,17V15A1,1 0 0,0 14,14M18,14A1,1 0 0,0 17,15V17A1,1 0 0,0 18,18A1,1 0 0,0 19,17V15A1,1 0 0,0 18,14Z",
+    "mdi:fire": "M17.66 11.2C17.43 10.9 17.15 10.64 16.89 10.38C16.22 9.78 15.46 9.35 14.82 8.72C13.33 7.26 13 4.85 13.95 3C13 3.23 12.17 3.75 11.46 4.32C8.87 6.4 7.85 10.07 9.07 13.22C9.11 13.32 9.15 13.42 9.15 13.55C9.15 13.77 9 13.97 8.8 14.05C8.57 14.15 8.33 14.09 8.14 13.93C8.08 13.88 8.04 13.83 8 13.76C6.87 12.33 6.69 10.28 7.45 8.64C5.78 10 4.87 12.3 5 14.47C5.06 14.97 5.12 15.47 5.29 15.97C5.43 16.57 5.7 17.17 6 17.7C7.08 19.43 8.95 20.67 10.96 20.92C13.1 21.19 15.39 20.8 17.03 19.32C18.86 17.66 19.5 15 18.56 12.72L18.43 12.46C18.22 12 17.66 11.2 17.66 11.2M14.5 17.5C14.22 17.74 13.76 18 13.4 18.1C12.28 18.5 11.16 17.94 10.5 17.28C11.69 17 12.4 16.12 12.61 15.23C12.78 14.43 12.46 13.77 12.33 13C12.21 12.26 12.23 11.63 12.5 10.94C12.69 11.32 12.89 11.7 13.13 12C13.9 13 15.11 13.44 15.37 14.8C15.41 14.94 15.43 15.08 15.43 15.23C15.46 16.05 15.1 16.95 14.5 17.5H14.5Z",
+    "mdi:door": "M8,3C6.89,3 6,3.89 6,5V21H18V5C18,3.89 17.11,3 16,3H8M8,5H16V19H8V5M13,11V13H15V11H13Z",
+    "mdi:washing-machine": "M14.83,11.17C16.39,12.73 16.39,15.27 14.83,16.83C13.27,18.39 10.73,18.39 9.17,16.83L14.83,11.17M6,2H18A2,2 0 0,1 20,4V20A2,2 0 0,1 18,22H6A2,2 0 0,1 4,20V4A2,2 0 0,1 6,2M7,4A1,1 0 0,0 6,5A1,1 0 0,0 7,6A1,1 0 0,0 8,5A1,1 0 0,0 7,4M10,4A1,1 0 0,0 9,5A1,1 0 0,0 10,6A1,1 0 0,0 11,5A1,1 0 0,0 10,4M12,8A6,6 0 0,0 6,14A6,6 0 0,0 12,20A6,6 0 0,0 18,14A6,6 0 0,0 12,8Z",
+  };
+  customElements.define("ha-icon", class extends HTMLElement {
+    static get observedAttributes() { return ["icon"]; }
+    attributeChangedCallback() {
+      const d = ICONS[this.getAttribute("icon")] || "";
+      this.innerHTML = `<svg viewBox="0 0 24 24" style="display:block;width:20px;height:20px;fill:currentColor"><path d="${d}"/></svg>`;
+    }
+  });
+</script>
+<script src="../dist/state-strip-card.js"></script>
+<script>
+{
+  const MIN = 60000, now = Date.now();
+  const rows = (list) => list.map(([agoMin, s]) => ({ s, lu: (now - agoMin * MIN) / 1000 }));
+  const data = {
+    "sensor.boiler": rows([[720, "idle"], [655, "heating"], [630, "idle"], [512, "heating"], [498, "idle"], [371, "heating"], [340, "idle"], [205, "heating"], [190, "idle"], [18, "heating"]]),
+    "binary_sensor.front_door": rows([[1440, "off"], [1210, "on"], [1204, "off"], [760, "on"], [752, "off"], [431, "on"], [402, "off"], [95, "on"], [92, "off"]]),
+    "sensor.washer": rows([[720, "idle"], [640, "washing"], [585, "rinsing"], [565, "spinning"], [550, "idle"], [330, "washing"], [262, "rinsing"], [240, "spinning"], [228, "drying"], [150, "idle"], [40, "washing"]]),
+    "person.sam": rows([[10080, "home"], [9500, "work"], [8990, "home"], [8060, "work"], [7540, "gym"], [7450, "home"], [6620, "work"], [6100, "home"], [5180, "work"], [4660, "not_home"], [4400, "home"], [2300, "not_home"], [2000, "gym"], [1900, "home"], [600, "work"], [90, "home"]]),
+    "switch.pump": rows([[10080, "off"], [8700, "on"], [8590, "off"], [5820, "on"], [5700, "off"], [2950, "on"], [2840, "off"], [230, "on"], [120, "off"]]),
+  };
+  const names = { "sensor.boiler": "Boiler", "binary_sensor.front_door": "Front door", "sensor.washer": "Washing machine", "person.sam": "Sam", "switch.pump": "Pump" };
+  const labels = { "binary_sensor.front_door": { on: "Open", off: "Closed" }, "person.sam": { not_home: "Away" } };
+  const states = {};
+  for (const [id, r] of Object.entries(data)) {
+    const last = r[r.length - 1];
+    states[id] = { entity_id: id, state: last.s, last_changed: new Date(last.lu * 1000).toISOString(), attributes: { friendly_name: names[id] } };
+  }
+  const hass = {
+    states,
+    locale: { language: "en", time_format: "24" },
+    config: { time_zone: Intl.DateTimeFormat().resolvedOptions().timeZone },
+    connection: { addEventListener() {}, removeEventListener() {} },
+    formatEntityState: (st, state = st.state) => {
+      const s = (labels[st.entity_id] || {})[state] || state;
+      return s.charAt(0).toUpperCase() + s.slice(1);
+    },
+    callWS: (msg) => Promise.resolve({ [msg.entity_ids[0]]: data[msg.entity_ids[0]] }),
+  };
+  const heating = { entity: "sensor.boiler", title: "Heating", hours: 12, active_states: ["heating"], icon: "mdi:radiator", active_icon: "mdi:fire" };
+  const door = { entity: "binary_sensor.front_door", hours: 24, active_color: "cyan", inactive_color: "grey", icon: "mdi:door" };
+  const washer = { entity: "sensor.washer", color_by: "state", hours: 12, icon: "mdi:washing-machine" };
+  const sam = { entity: "person.sam", color_by: "state", layout: "slim", hours: 168, show_total: false };
+  const pump = { entity: "switch.pump", layout: "slim", hours: 168, active_color: "green", inactive_color: "grey" };
+  const sets = { all: [heating, door, washer], states: [washer, sam], slim: [pump] };
+  for (const config of sets[params.get("show")] || sets.all) {
+    const el = document.createElement("state-strip-card");
+    el.setConfig(config);
+    el.hass = hass;
+    document.getElementById("stage").appendChild(el);
+  }
+}
+</script>
